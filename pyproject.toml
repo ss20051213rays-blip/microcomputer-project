@@ -27,10 +27,11 @@ pi = [
     "sounddevice>=0.4.0",
     "pyserial>=3.5",
     "pigpio>=1.78",
+    "sherpa-onnx>=1.13.4",
 ]
 
 [project.scripts]
-pantilt = "pantilt.app:main"
+pantilt = "pantilt.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
