@@ -10,7 +10,9 @@ from pantilt.infrastructure.paths import DEFAULT_CONFIG
 
 @pytest.fixture
 def app_config() -> Dict[str, Any]:
-    return load_config(DEFAULT_CONFIG)
+    config = load_config(DEFAULT_CONFIG)
+    config["servo"]["startup_pitch_angle"] = 0.0
+    return config
 
 
 @pytest.fixture

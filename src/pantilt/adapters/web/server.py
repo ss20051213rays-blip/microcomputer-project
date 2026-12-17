@@ -645,6 +645,7 @@ class ThreadedHTTPServer(http.server.ThreadingHTTPServer):
 
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = max(http.server.ThreadingHTTPServer.request_queue_size, 32)
 
     def __init__(self, server_address: Tuple[str, int], RequestHandlerClass, adapter: "WebRuntimeAdapter"):
         self.adapter = adapter

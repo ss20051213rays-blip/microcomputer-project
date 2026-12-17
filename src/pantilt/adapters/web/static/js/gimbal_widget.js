@@ -28,7 +28,7 @@ export class GimbalWidget {
                     <div class="gauge-card" id="gauge-yaw">
                         <div class="gauge-header">
                             <span class="gauge-title">YAW 偏航角</span>
-                            <span class="gauge-limits">[-90° ~ +90°]</span>
+                            <span class="gauge-limits" id="yaw-limits">—</span>
                         </div>
                         <div class="gauge-body">
                             <div class="gauge-arc-wrap">
@@ -84,9 +84,9 @@ export class GimbalWidget {
                             <div></div>
                             <button class="dpad-btn" id="jog-up" title="Pitch + (向上抬头)">▲</button>
                             <div></div>
-                            <button class="dpad-btn" id="jog-left" title="Yaw - (向左偏航)">◀</button>
+                            <button class="dpad-btn" id="jog-left" title="Yaw −（向左偏航）">◀</button>
                             <button class="dpad-btn center-btn" id="jog-center" title="一键安全回中 (0°, 0°)">🎯</button>
-                            <button class="dpad-btn" id="jog-right" title="Yaw + (向右偏航)">▶</button>
+                            <button class="dpad-btn" id="jog-right" title="Yaw +（向右偏航）">▶</button>
                             <div></div>
                             <button class="dpad-btn" id="jog-down" title="Pitch - (向下低头)">▼</button>
                             <div></div>
@@ -296,6 +296,10 @@ export class GimbalWidget {
         const status = telemetry.status || {};
         const laser = telemetry.laser || {};
 
+        const yawLimits = this.container.querySelector('#yaw-limits');
+        if (yawLimits && Number.isFinite(servo.min_yaw) && Number.isFinite(servo.max_yaw)) {
+            yawLimits.textContent = `[${servo.min_yaw}° ~ ${servo.max_yaw}°]`;
+        }
         this.updateAngles(servo.yaw, servo.pitch);
         this.updateMode(status.control_mode);
         this.updateLaser(laser.is_on);
@@ -307,7 +311,7 @@ export class GimbalWidget {
             const yawEl = this.container.querySelector('#yaw-value');
             if (yawEl) yawEl.textContent = `${this.currentYaw > 0 ? '+' : ''}${this.currentYaw.toFixed(1)}°`;
 
-            // 更新表盘指针 (Yaw: -90°~+90° 映射到 SVG 角度 -60° ~ +60°)
+            // 水平指针围绕现场零度显示，行程由遥测给出。
             const needle = this.container.querySelector('#yaw-needle');
             if (needle) {
                 const rot = (this.currentYaw / 90) * 60;

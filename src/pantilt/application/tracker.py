@@ -88,6 +88,8 @@ class PanTiltTrackerApp:
     def start(self) -> bool:
         """启动各子系统并准备进入主控循环。"""
         logger.info("正在启动云台主控系统...")
+        if not self.servo.home_connected_bus():
+            return False
         if not self.audio.start():
             logger.error("音频管线启动失败，系统安全退出。")
             self.stop()
@@ -99,7 +101,8 @@ class PanTiltTrackerApp:
             self.stop()
             return False
 
-        self.servo.center()
+        if self.servo.ser is None:
+            self.servo.center()
         self.running = True
         now = time.monotonic()
         self.start_mono = now
@@ -115,9 +118,10 @@ class PanTiltTrackerApp:
 
     def stop(self):
         """安全停机：停止运行时适配器与感知管线，舵机回中并释放扭矩。"""
-        if not self.running and not self.audio.running and not self.vision.running:
+        if not self.running and not self.audio.running and not self.vision.running and self.servo.ser is None:
             return
         logger.info("正在安全停止系统...")
+        was_running = self.running
         self.running = False
         if self.console:
             self.console.stop()
@@ -138,8 +142,11 @@ class PanTiltTrackerApp:
             logger.error(f"停止音频管线异常: {e}")
 
         try:
-            self.servo.center()
-            self.servo.disable()
+            try:
+                if was_running and self.servo.min_yaw <= self.servo.current_yaw <= self.servo.max_yaw:
+                    self.servo.center()
+            finally:
+                self.servo.disable()
         except Exception as e:
             logger.error(f"舵机断电安全处理异常: {e}")
 
@@ -185,13 +192,21 @@ class PanTiltTrackerApp:
             return
 
         # 4. 状态机演进
+        yaw, pitch = self.servo.get_angles()
+        position_verified = True
+        if self.state == SystemState.TURN_AND_RESPOND and self.servo.ser is not None:
+            actual = self.servo.read_bus_angles()
+            position_verified = actual is not None
+            if actual is not None:
+                yaw, pitch = actual
         res = self.state_machine.step(
             now=now,
             audio_event=audio_ev,
             vision_obs=obs,
-            current_angle=self.servo.current_angle,
-            current_pitch=self.servo.current_pitch,
+            current_angle=yaw,
+            current_pitch=pitch,
             controller=self.controller,
+            position_verified=position_verified,
         )
         if self.audio.wakeup_active:
             self.audio.set_wakeup_listening(
@@ -206,13 +221,15 @@ class PanTiltTrackerApp:
                 pass
 
         if res.servo_action == "set_angles":
+            dispatch_started = time.monotonic()
             self.servo.set_angles(yaw=res.target_angle, pitch=res.target_pitch_angle)
+            self.state_machine.turn_start_mono += time.monotonic() - dispatch_started
         elif res.servo_action == "set_angle":
             self.servo.set_angle(res.target_angle)
         elif res.servo_action == "step":
             self.servo.step(res.delta_yaw, res.delta_pitch, period_s=self.controller.period_s)
         elif res.servo_action == "center":
-            self.servo.center()
+            self.servo.set_angles(self.servo.startup_yaw, self.servo.startup_pitch)
 
     def run(self) -> int:
         """主循环执行体。"""

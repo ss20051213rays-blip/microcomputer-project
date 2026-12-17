@@ -22,7 +22,7 @@ def main():
     parser = argparse.ArgumentParser(description="微雪串行总线舵机与二维云台调试工具")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG), help="配置文件路径")
     parser.add_argument("--dry-run", action="store_true", help="脱机模拟模式")
-    parser.add_argument("--yaw", type=float, help="设置水平偏航角度 (-90 ~ 90)")
+    parser.add_argument("--yaw", type=float, help="设置水平偏航角度（使用配置文件的限位）")
     parser.add_argument("--pitch", type=float, help="设置垂直俯仰角度 (-30 ~ 45)")
     parser.add_argument("--center", action="store_true", help="两轴归中 (0, 0)")
     parser.add_argument("--sweep", action="store_true", help="执行双轴扫掠测试")
@@ -38,6 +38,8 @@ def main():
     logger.info(f"串口: {cfg_servo.get('serial_port')} | 波特率: {cfg_servo.get('baudrate')} | Yaw ID={cfg_servo.get('yaw_id')}, Pitch ID={cfg_servo.get('pitch_id')}")
 
     controller = ServoController(cfg_servo, dry_run=args.dry_run)
+    if not controller.home_connected_bus():
+        return
 
     if args.center:
         logger.info("执行两轴归中...")
@@ -109,7 +111,7 @@ def main():
                 controller.set_angles(0.0, 0.0)
             elif choice == "4":
                 try:
-                    y_str = input("请输入 Yaw 角度 (-90 ~ 90): ").strip()
+                    y_str = input(f"请输入 Yaw 角度 ({controller.min_yaw:g} ~ {controller.max_yaw:g}): ").strip()
                     p_str = input("请输入 Pitch 角度 (-30 ~ 45): ").strip()
                     y = float(y_str) if y_str else None
                     p = float(p_str) if p_str else None

@@ -40,7 +40,7 @@ class TrackerStateMachine:
         self.turn_settle_s = float(cfg.get("turn_settle_s", 0.3))
         self.search_timeout_s = max(0.0, float(cfg.get("search_timeout_s", 4.5)))
         self.search_sweep_interval_s = max(0.05, float(cfg.get("search_sweep_interval_s", 0.5)))
-        self.lost_timeout_s = float(cfg.get("lost_timeout_s", 0.0))  # TRACK_FACE 默认无限等待续跟
+        self.lost_timeout_s = float(cfg.get("lost_timeout_s", 0.0))
         self.min_yaw = float(servo_cfg.get("min_yaw_angle", -90.0))
         self.max_yaw = float(servo_cfg.get("max_yaw_angle", 90.0))
         self.min_pitch = float(servo_cfg.get("min_pitch_angle", -30.0))
@@ -130,12 +130,18 @@ class TrackerStateMachine:
 
     def step(self, now: float, audio_event: Optional[AudioEvent],
              vision_obs: Optional[VisionObservation], current_angle: float,
-             controller: DeadzoneStepController, current_pitch: float = 0.0) -> StateMachineResult:
+             controller: DeadzoneStepController, current_pitch: float = 0.0,
+             position_verified: bool = True) -> StateMachineResult:
         """消费当前观测并返回至多一个执行器动作。"""
         res = StateMachineResult(state=self.state)
 
         if self.state == SystemState.IDLE:
-            if audio_event is not None:
+            if controller.is_fresh_face(vision_obs, now):
+                self.state = SystemState.TRACK_FACE
+                res.state = self.state
+                logger.info("[状态转移] IDLE -> TRACK_FACE | 待机时直接检测到人脸。")
+                self._track_observation(res, now, vision_obs, controller)
+            elif audio_event is not None:
                 self.turn_target_angle = max(self.min_yaw, min(self.max_yaw, audio_event.theta_audio_deg))
                 self.turn_start_mono = now
                 self.turn_settle_start_mono = None
@@ -151,18 +157,20 @@ class TrackerStateMachine:
         elif self.state == SystemState.TURN_AND_RESPOND:
             res.drain_audio = True
             elapsed = max(0.0, now - self.turn_start_mono)
-            at_yaw = abs(current_angle - self.turn_target_angle) <= 0.5
-            at_pitch = abs(current_pitch - self.search_pitch_angle) <= 0.5
-            if at_yaw and at_pitch:
+            at_yaw = abs(current_angle - self.turn_target_angle) <= 0.75
+            at_pitch = abs(current_pitch - self.search_pitch_angle) <= 0.75
+            if position_verified and at_yaw and at_pitch:
                 if self.turn_settle_start_mono is None:
                     self.turn_settle_start_mono = now
                 elif now - self.turn_settle_start_mono >= self.turn_settle_s:
                     self._enter_search(now, current_angle)
                     res.state = self.state
-            elif elapsed >= self.turn_timeout_s:
-                logger.warning("[状态转移] TURN_AND_RESPOND 转向超时，按当前方向进入寻脸。")
-                self._enter_search(now, current_angle)
-                res.state = self.state
+            else:
+                self.turn_settle_start_mono = None
+                if elapsed >= self.turn_timeout_s:
+                    logger.warning("[状态转移] TURN_AND_RESPOND 转向超时，按当前方向进入寻脸。")
+                    self._enter_search(now, current_angle)
+                    res.state = self.state
 
         elif self.state == SystemState.SEARCH_FACE:
             res.drain_audio = True
@@ -191,6 +199,11 @@ class TrackerStateMachine:
             res.drain_audio = True
             if controller.is_fresh_face(vision_obs, now):
                 self._track_observation(res, now, vision_obs, controller)
+            elif self.lost_timeout_s > 0 and now - self.last_face_mono >= self.lost_timeout_s:
+                self.reset(now)
+                controller.reset()
+                res.state = self.state
+                logger.info("[状态转移] TRACK_FACE -> IDLE | 人脸持续离开画面，恢复待机监听。")
             else:
                 self._recover_face(res, now, vision_obs, current_angle, current_pitch, controller)
 

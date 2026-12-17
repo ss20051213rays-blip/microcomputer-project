@@ -25,10 +25,11 @@ def run_simulation_test(config: Optional[Dict[str, Any]] = None) -> bool:
         assert app.state == SystemState.IDLE
         checks.append("初始待机与双轴归中")
 
-        app.audio.event_queue.put(AudioEvent(now, -25.0, "left", 0.9, "test"))
+        audio_angle = min(app.servo.max_yaw, 15.0)
+        app.audio.event_queue.put(AudioEvent(now, audio_angle, "right", 0.9, "test"))
         app.tick(now)
         assert app.state == SystemState.TURN_AND_RESPOND
-        assert app.servo.current_yaw == -25.0
+        assert app.servo.current_yaw == audio_angle
         assert app.servo.current_pitch == 30.0
         checks.append("音频触发方位转向并预抬俯仰")
 
@@ -43,7 +44,7 @@ def run_simulation_test(config: Optional[Dict[str, Any]] = None) -> bool:
         ))
         app.tick(now)
         assert app.state == SystemState.TRACK_FACE
-        assert app.servo.current_yaw > -25.0 and app.servo.current_pitch > 0.0
+        assert app.servo.current_yaw > audio_angle and app.servo.current_pitch > 0.0
         checks.append("人脸入画后立即进入双轴比例跟踪")
 
         held = app.servo.get_angles()

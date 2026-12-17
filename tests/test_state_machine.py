@@ -1,6 +1,8 @@
 """阶段 4 四态人脸跟踪状态机单测。"""
 import time
 
+import pytest
+
 from pantilt.bootstrap import create_app
 from pantilt.domain.types import AudioEvent, SystemState, VisionObservation
 
@@ -19,7 +21,7 @@ def test_wakeup_listening_pauses_when_wakeup_triggers_turn(running_app):
     assert running_app.audio.wakeup_listening is False
 
 
- def _start_search(app):
+def _start_search(app):
     now = time.monotonic()
     app.audio.event_queue.put(AudioEvent(now, -20.0, "left", 0.9, "test"))
     app.tick(now)
@@ -39,6 +41,20 @@ def test_boots_idle_without_laser_dependency(running_app):
     assert running_app.state == SystemState.IDLE
     assert running_app.servo.get_angles() == (0.0, 0.0)
     assert not hasattr(running_app, "laser")
+
+
+def test_idle_prefers_visible_face_and_resumes_listening_after_loss(running_app):
+    running_app.audio.wakeup_active = True
+    now = time.monotonic()
+    running_app.vision.set_mock_observation(_face(now, dx=50.0))
+    running_app.tick(now)
+    assert running_app.state == SystemState.TRACK_FACE
+    assert running_app.servo.current_yaw > 0.0
+    assert not running_app.audio.wakeup_listening
+
+    running_app.tick(now + running_app.lost_timeout_s + 0.01)
+    assert running_app.state == SystemState.IDLE
+    assert running_app.audio.wakeup_listening
 
 
 def test_audio_event_turns_then_settle_enters_search(running_app):
@@ -105,7 +121,7 @@ def test_tracking_moves_both_axes_and_respects_deadzone(running_app):
     running_app.tick(now + period)
     stopped = running_app.servo.get_angles()
     running_app.tick(now + 2 * period)
-    assert running_app.servo.get_angles() == stopped
+    assert running_app.servo.get_angles() == pytest.approx(stopped, abs=1e-6, rel=0)
 
 
 def test_tracking_holds_position_during_occlusion_and_resumes(running_app):

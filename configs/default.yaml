@@ -97,8 +97,11 @@ servo:
 
   yaw_sign: 1                     # 水平运动方向修正：1 或 -1（2026-11-22 实测确认：-20° 逆时针向左，1 正确）
   pitch_sign: 1                   # 俯仰运动方向修正：1 或 -1（2026-11-22 实测确认：+15° 向上抬头，1 正确）
-  yaw_offset_deg: 33.0            # 水平机械零位偏置（°）：2026-11-22 实机微调校平
+  yaw_offset_deg: 33.0            # 原始正前方的机械零位偏置（°）
+  yaw_encoder_offset_raw: 0      # 水平舵机 ID 1 原始编码器偏置回读值
   pitch_offset_deg: -17.0         # 俯仰机械零位偏置（°）：2026-11-22 实机微调校平
+  startup_yaw_angle: 0.0          # 原始正前方
+  startup_pitch_angle: 30.0       # 开机后抬头，适配近距离人脸取景
 
   # 跟踪死区、角速度与加速度
   step_deg_yaw: 2.0               # 水平每次步进量（°）
@@ -117,7 +120,7 @@ servo:
   pulse_min_us: 500
   pulse_max_us: 2500
   servo_mid: 1500
-  min_angle: -90.0
+  min_angle: -90.0                # 仅旧版 PWM 使用
   max_angle: 90.0
   servo_sign: 1
   step_deg: 2.0
@@ -141,7 +144,7 @@ dual_mcu:
 # ── 控制逻辑参数（M5）─────────────────────────────────────────────────────
 control:
   turn_timeout_s: 1.5             # 粗测向转向超时（s），超时后进入寻脸
-  lost_timeout_s: 0.0              # TRACK_FACE 丢脸后默认不超时退出，保持等待续跟
+  lost_timeout_s: 8.0              # 连续丢脸后恢复待机监听（0 = 一直等待续跟）
   turn_settle_s: 0.3              # 转向到位平息时间（s）
   search_pitch_deg: 30.0           # 进入寻脸前预抬俯仰，适配近距（约0.5m）人脸取景
   search_timeout_s: 4.5            # 寻脸微扫总时长（s），结束后安全回中
@@ -157,9 +160,9 @@ wakeup:
   enabled: true
   model_dir: "~/.local/share/pantilt-kws/models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
   keywords_file: "configs/kws_wenetspeech.txt"
-  threshold: 0.15
-  score: 1.5
-  input_gain: 4.0
+  threshold: 0.10                 # 采用约 1 米现场复测参数
+  score: 2.0
+  input_gain: 6.0
   num_threads: 1
   max_active_paths: 4
   provider: "cpu"

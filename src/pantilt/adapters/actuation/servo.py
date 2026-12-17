@@ -13,6 +13,11 @@ except ImportError:
 
 logger = logging.getLogger("App")
 BUS_STEPS_PER_DEGREE = 4096.0 / 360.0
+BUS_TORQUE_ENABLE = 0x28
+BUS_GOAL_POSITION = 0x2A
+BUS_PRESENT_POSITION = 0x38
+BUS_POSITION_OFFSET = 0x1F
+BUS_HOME_TOLERANCE = 8
 
 class ServoController:
     """
@@ -39,11 +44,14 @@ class ServoController:
         self.max_yaw = float(self.config.get("max_yaw_angle", self.config.get("max_angle", 90.0)))
         self.yaw_sign = int(self.config.get("yaw_sign", self.config.get("servo_sign", 1)))
         self.yaw_offset_deg = float(self.config.get("yaw_offset_deg", 0.0))
+        self.yaw_encoder_offset_raw = self.config.get("yaw_encoder_offset_raw")
+        self.startup_yaw = float(self.config.get("startup_yaw_angle", 0.0))
 
         self.min_pitch = float(self.config.get("min_pitch_angle", -30.0))
         self.max_pitch = float(self.config.get("max_pitch_angle", 45.0))
         self.pitch_sign = int(self.config.get("pitch_sign", 1))
         self.pitch_offset_deg = float(self.config.get("pitch_offset_deg", 0.0))
+        self.startup_pitch = float(self.config.get("startup_pitch_angle", 0.0))
 
         # 保持旧属性兼容
         self.min_angle = self.min_yaw
@@ -109,9 +117,11 @@ class ServoController:
         if not self.ser:
             return
 
-        # 角度映射到 0~4095 原始值
         raw_pos = int(2048 + angle_deg * BUS_STEPS_PER_DEGREE)
         raw_pos = max(0, min(4095, raw_pos))
+        self._send_bus_position(servo_id, raw_pos, time_ms, speed)
+
+    def _send_bus_position(self, servo_id, raw_pos, time_ms=0, speed=0):
         # 跟踪时避免用同一编码器刻度反复重发目标，打断舵机内部的运动。
         if speed and self._last_bus_position.get(servo_id) == raw_pos:
             return
@@ -127,7 +137,7 @@ class ServoController:
 
         length = 9  # INST + REG + 6 params + CHKSUM (length = params + 2)
         instruction = 0x03 # WRITE
-        reg_addr = 0x2A
+        reg_addr = BUS_GOAL_POSITION
 
         packet = [0xFF, 0xFF, servo_id, length, instruction, reg_addr, pos_l, pos_h, time_l, time_h, spd_l, spd_h]
         checksum = (~(sum(packet[2:]) & 0xFF)) & 0xFF
@@ -150,7 +160,7 @@ class ServoController:
             return
         length = 4
         instruction = 0x03
-        reg_addr = 0x28 # TORQUE_ENABLE
+        reg_addr = BUS_TORQUE_ENABLE
         val = 1 if enable else 0
         packet = [0xFF, 0xFF, servo_id, length, instruction, reg_addr, val]
         checksum = (~(sum(packet[2:]) & 0xFF)) & 0xFF
@@ -163,6 +173,109 @@ class ServoController:
             self.ser.reset_input_buffer()
         except Exception as e:
             logger.error(f"总线舵机设置扭矩失败: {e}")
+
+    def _read_bus_register(self, servo_id, address, size):
+        body = bytes((servo_id, 4, 0x02, address, size))
+        request = b"\xff\xff" + body + bytes((~sum(body) & 0xFF,))
+        frame_size = 6 + size
+        header = bytes((0xFF, 0xFF, servo_id, size + 2, 0))
+        for _ in range(2):
+            self.ser.reset_input_buffer()
+            self.ser.write(request)
+            self.ser.flush()
+            data = self.ser.read(frame_size)
+            if data == request[:frame_size]:
+                data += self.ser.read(len(request))
+            for start in range(len(data) - frame_size + 1):
+                frame = data[start:start + frame_size]
+                if frame.startswith(header) and (sum(frame[2:]) & 0xFF) == 0xFF:
+                    return int.from_bytes(frame[5:-1], "little")
+        return None
+
+    def _move_bus_to(self, targets, starting_positions, speed):
+        # SP-15S 接收位置命令时会自行使能扭矩，到位后用编码器确认。
+        for servo_id, target in targets.items():
+            for _ in range(3):
+                self._send_bus_position(servo_id, target, speed=speed)
+                if self._read_bus_register(servo_id, BUS_GOAL_POSITION, 2) == target:
+                    break
+                self._last_bus_position.pop(servo_id, None)
+            else:
+                raise RuntimeError(f"ID {servo_id} 未确认目标位置")
+
+        travel = max(abs(target - starting_positions[sid]) for sid, target in targets.items())
+        deadline = time.monotonic() + travel / speed + 2.0
+        while True:
+            positions = {sid: self._read_bus_register(sid, BUS_PRESENT_POSITION, 2) for sid in targets}
+            if all(positions[sid] is not None and abs(positions[sid] - target) <= BUS_HOME_TOLERANCE
+                   for sid, target in targets.items()):
+                return positions
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"舵机转向超时，末次位置回读：{positions}")
+            time.sleep(0.15)
+
+    def _bus_yaw_position(self, yaw):
+        return int(2048 + (yaw + self.yaw_offset_deg) * self.yaw_sign * BUS_STEPS_PER_DEGREE)
+
+    def home_connected_bus(self):
+        """确认两轴上线，将云台移到启动姿态并回读位置。"""
+        if self.ser is None:
+            return True
+
+        axes = (
+            (self.yaw_id, self.yaw_sign, self.yaw_offset_deg, self.startup_yaw, self.min_yaw, self.max_yaw),
+            (self.pitch_id, self.pitch_sign, self.pitch_offset_deg, self.startup_pitch, self.min_pitch, self.max_pitch),
+        )
+        motion_requested = False
+        try:
+            if self.yaw_encoder_offset_raw is not None:
+                offset = self._read_bus_register(self.yaw_id, BUS_POSITION_OFFSET, 2)
+                if offset != self.yaw_encoder_offset_raw:
+                    raise RuntimeError(f"水平舵机零位标定不匹配：预期 {self.yaw_encoder_offset_raw}，回读 {offset}")
+            if not self.min_pitch <= self.startup_pitch <= self.max_pitch:
+                raise RuntimeError("俯仰启动角超出软件限位")
+            positions = {}
+            targets = {}
+            for servo_id, sign, offset, home, low, high in axes:
+                position = self._read_bus_register(servo_id, BUS_PRESENT_POSITION, 2)
+                if position is None or not 0 <= position <= 4095:
+                    raise RuntimeError(f"ID {servo_id} 未返回有效位置")
+                actual = (position - 2048) / BUS_STEPS_PER_DEGREE * sign - offset
+                tolerance = BUS_HOME_TOLERANCE / BUS_STEPS_PER_DEGREE
+                if not min(low, home) - tolerance <= actual <= max(high, home) + tolerance:
+                    raise RuntimeError(f"ID {servo_id} 当前位置 {actual:.1f}° 超出归位行程")
+                targets[servo_id] = int(2048 + (home + offset) * sign * BUS_STEPS_PER_DEGREE)
+                if not 0 <= targets[servo_id] <= 4095:
+                    raise RuntimeError(f"ID {servo_id} 启动姿态超出编码器范围")
+                positions[servo_id] = position
+
+            motion_requested = True
+            speed = round(20 * BUS_STEPS_PER_DEGREE)
+            yaw_now = positions[self.yaw_id]
+            yaw_target = targets[self.yaw_id]
+            pitch_target = targets[self.pitch_id]
+            self._move_bus_to({self.pitch_id: pitch_target}, positions, speed)
+            if abs(yaw_now - yaw_target) >= 150 * BUS_STEPS_PER_DEGREE:
+                # 大角度归位分成两段，沿编码器同一侧转到目标。
+                intermediate = {self.yaw_id: (yaw_now + yaw_target) // 2}
+                positions.update(self._move_bus_to(intermediate, positions, speed))
+            self._move_bus_to({self.yaw_id: yaw_target}, positions, speed)
+            for servo_id, target in targets.items():
+                position = self._read_bus_register(servo_id, BUS_PRESENT_POSITION, 2)
+                if position is None or abs(position - target) > BUS_HOME_TOLERANCE:
+                    raise RuntimeError(f"ID {servo_id} 未确认到达启动姿态")
+            self.current_yaw = self.current_angle = self.startup_yaw
+            self.current_pitch = self.startup_pitch
+            logger.info("总线舵机已自动归位：Yaw=%g°，Pitch=%g°。", self.startup_yaw, self.startup_pitch)
+            return True
+        except (OSError, RuntimeError) as exc:
+            logger.error("总线舵机自动归位失败：%s", exc)
+            if motion_requested:
+                self.disable()
+            else:
+                self.ser.close()
+                self.ser = None
+            return False
 
     # ── PWM 驱动分段映射辅助方法 ───────────────────────────────────────────
     def _angle_to_pulse(self, angle):
@@ -197,6 +310,16 @@ class ServoController:
             elif yaw > self.max_yaw:
                 logger.warning(f"Target yaw {yaw}° clipped to max {self.max_yaw}°")
                 yaw = self.max_yaw
+            if self.ser is not None and abs(yaw - self.current_yaw) >= 150:
+                origin = self._read_bus_register(self.yaw_id, BUS_PRESENT_POSITION, 2)
+                if origin is None or not 0 <= origin <= 4095:
+                    raise RuntimeError("读取水平位置失败，无法执行大角度转向")
+                target = self._bus_yaw_position(yaw)
+                if abs(target - origin) >= 150 * BUS_STEPS_PER_DEGREE:
+                    # 大角度转向经行程中点，避免舵机跨编码器零点择近路。
+                    midpoint = (origin + target) // 2
+                    self._move_bus_to({self.yaw_id: midpoint}, {self.yaw_id: origin},
+                                      round(90 * BUS_STEPS_PER_DEGREE))
             self.current_yaw = float(yaw)
             self.current_angle = self.current_yaw # 保持向后兼容
 
@@ -252,6 +375,19 @@ class ServoController:
     def get_angles(self):
         """获取当前两轴角度 (Yaw, Pitch)"""
         return self.current_yaw, self.current_pitch
+
+    def read_bus_angles(self):
+        """回读两轴编码器角度，读回失败时返回 None。"""
+        angles = []
+        for servo_id, sign, offset in (
+            (self.yaw_id, self.yaw_sign, self.yaw_offset_deg),
+            (self.pitch_id, self.pitch_sign, self.pitch_offset_deg),
+        ):
+            position = self._read_bus_register(servo_id, BUS_PRESENT_POSITION, 2)
+            if position is None or not 0 <= position <= 4095:
+                return None
+            angles.append((position - 2048) / BUS_STEPS_PER_DEGREE * sign - offset)
+        return tuple(angles)
 
     def disable(self):
         """安全释放舵机扭矩与输出"""
